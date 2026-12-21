@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TikTok LIVE Voice — Painel</title>
+<style>
+:root{color-scheme:dark;font-family:system-ui,sans-serif;background:#101318;color:#f4f5f7}
+body{margin:0;padding:18px;max-width:720px;margin:auto}
+h1{font-size:1.45rem} .muted{color:#aeb6c2}
+button,input{font:inherit;border-radius:12px;padding:12px;border:1px solid #414957;background:#202733;color:white}
+button{cursor:pointer;background:#315fe8;border:0;font-weight:650}
+input{width:100%;box-sizing:border-box;margin:8px 0 12px}
+.panel{background:#1a2029;border:1px solid #343d4a;border-radius:16px;padding:14px;margin:14px 0}
+#status{font-weight:650} .comment{padding:10px 0;border-bottom:1px solid #343d4a}
+.comment:last-child{border:0}.name{color:#9eb8ff;font-weight:700}
+.actions{display:flex;gap:8px;flex-wrap:wrap}.actions button{flex:1}
+#feed{max-height:45vh;overflow:auto}
+.small{font-size:.88rem}
+</style>
+</head>
+<body>
+<h1>Leitor de comentários — TikTok LIVE</h1>
+<p class="muted">Painel da TikTok LIVE. Abra no segundo celular, informe o endereço do servidor Python e o código do painel; depois toque em conectar para liberar o áudio.</p>
+<div class="panel">
+  <label for="server">Endereço do servidor Python (Render)</label>
+  <input id="server" type="url" placeholder="https://seu-servidor.onrender.com">
+  <label for="token">Código do painel</label>
+  <input id="token" type="password" placeholder="Código configurado no servidor">
+  <div class="actions">
+    <button id="connect">Conectar e ativar áudio</button>
+    <button id="disconnect" type="button">Desconectar</button>
+  </div>
+  <p id="status" class="muted">Desconectado</p>
+  <p class="small muted">Voz automática: português brasileiro (Francisca). Mantenha esta página aberta durante a LIVE.</p>
+</div>
+<div class="panel">
+  <strong>Comentários recebidos</strong>
+  <div id="feed"><p class="muted">Aguardando comentários…</p></div>
+</div>
+<div class="panel">
+  <strong>Modo manual ElevenLabs</strong>
+  <p class="small muted">O comentário mais recente também aparece aqui. Use copiar e cole no site da ElevenLabs. O navegador não consegue preencher outro site diretamente.</p>
+  <textarea id="manualText" rows="3" style="width:100%;box-sizing:border-box;background:#202733;color:white;border:1px solid #414957;border-radius:12px;padding:10px"></textarea>
+  <button id="copy" type="button">Copiar comentário</button>
+</div>
+<script>
+let socket=null, audioContext=null, busy=false;
+const statusEl=document.getElementById('status');
+const feed=document.getElementById('feed');
+const manualText=document.getElementById('manualText');
+function status(s){statusEl.textContent=s}
+function addComment(c){
+  if(feed.querySelector('.muted')) feed.innerHTML='';
+  const div=document.createElement('div'); div.className='comment';
+  const name=document.createElement('div'); name.className='name'; name.textContent=c.username;
+  const body=document.createElement('div'); body.textContent=c.text;
+  div.append(name,body); feed.prepend(div);
+  while(feed.children.length>30) feed.lastChild.remove();
+  manualText.value=c.text;
+}
+async function playBase64(b64){
+  if(!audioContext) audioContext=new (window.AudioContext||window.webkitAudioContext)();
+  if(audioContext.state==='suspended') await audioContext.resume();
+  const raw=Uint8Array.from(atob(b64), c=>c.charCodeAt(0));
+  const decoded=await audioContext.decodeAudioData(raw.buffer);
+  await new Promise(resolve=>{
+    const source=audioContext.createBufferSource();
+    source.buffer=decoded; source.connect(audioContext.destination);
+    source.onended=resolve; source.start();
+  });
+}
+document.getElementById('connect').onclick=async()=>{
+  if(socket && socket.readyState===WebSocket.OPEN) return;
+  try{
+    audioContext=new (window.AudioContext||window.webkitAudioContext)();
+    await audioContext.resume();
+    const backend=document.getElementById('server').value.trim().replace(/\\/$/,'');
+    if(!backend){status('Informe primeiro o endereço do servidor Python.');return;}
+    const backendUrl=new URL(backend);
+    const scheme=backendUrl.protocol==='https:'?'wss':'ws';
+    const token=encodeURIComponent(document.getElementById('token').value);
+    socket=new WebSocket(`${scheme}://${backendUrl.host}/ws?token=${token}`);
+    socket.onopen=()=>{status('Conectado — áudio ativado');socket.send('ready')};
+    socket.onmessage=async ev=>{
+      const msg=JSON.parse(ev.data);
+      if(msg.type==='connected') status(`Conectado ao @${msg.username} — voz ${msg.voice}`);
+      if(msg.type==='new_comment') addComment(msg.comment);
+      if(msg.type==='comment_audio'){
+        addComment(msg.comment);
+        if(msg.auto_reply){
+          status('Resposta automática: ' + msg.spoken_text);
+        }
+        try{await playBase64(msg.audio)}catch(e){status('Comentário recebido, mas não foi possível tocar o áudio.')}
+      }
+      if(msg.type==='error') status(msg.message);
+    };
+    socket.onclose=()=>status('Desconectado');
+    socket.onerror=()=>status('Erro de conexão. Confira o endereço e o código.');
+  }catch(e){status('Não foi possível ativar o áudio neste navegador.')}
+};
+document.getElementById('disconnect').onclick=()=>{if(socket)socket.close();socket=null;status('Desconectado')};
+document.getElementById('copy').onclick=async()=>{
+  try{await navigator.clipboard.writeText(manualText.value);status('Comentário copiado. Cole na ElevenLabs.')}
+  catch(e){manualText.select();status('Selecione e copie o comentário manualmente.')}
+};
+</script>
+</body>
+</html>
