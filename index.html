@@ -7,14 +7,23 @@
 <style>
 :root{color-scheme:dark;font-family:system-ui,sans-serif;background:#101318;color:#f4f5f7}
 body{margin:0;padding:18px;max-width:720px;margin:auto}
-h1{font-size:1.45rem} .muted{color:#aeb6c2}
-button,input{font:inherit;border-radius:12px;padding:12px;border:1px solid #414957;background:#202733;color:white}
+h1{font-size:1.45rem}
+.muted{color:#aeb6c2}
+.ok{color:#6ee7a8}
+.warn{color:#ffd479}
+.err{color:#ff9b9b}
+button,input,textarea{font:inherit;border-radius:12px;padding:12px;border:1px solid #414957;background:#202733;color:white}
 button{cursor:pointer;background:#315fe8;border:0;font-weight:650}
+button:disabled{opacity:.5;cursor:not-allowed}
 input{width:100%;box-sizing:border-box;margin:8px 0 12px}
 .panel{background:#1a2029;border:1px solid #343d4a;border-radius:16px;padding:14px;margin:14px 0}
-#status{font-weight:650} .comment{padding:10px 0;border-bottom:1px solid #343d4a}
-.comment:last-child{border:0}.name{color:#9eb8ff;font-weight:700}
-.actions{display:flex;gap:8px;flex-wrap:wrap}.actions button{flex:1}
+#status{font-weight:650;margin:12px 0 6px}
+#tiktokStatus,#audioStatus{margin:6px 0}
+.comment{padding:10px 0;border-bottom:1px solid #343d4a}
+.comment:last-child{border:0}
+.name{color:#9eb8ff;font-weight:700}
+.actions{display:flex;gap:8px;flex-wrap:wrap}
+.actions button{flex:1}
 #feed{max-height:45vh;overflow:auto}
 .small{font-size:.88rem}
 </style>
@@ -24,15 +33,17 @@ input{width:100%;box-sizing:border-box;margin:8px 0 12px}
 <p class="muted">Painel da TikTok LIVE. Abra no segundo celular, informe o endereço do servidor Python e o código do painel; depois toque em conectar para liberar o áudio.</p>
 <div class="panel">
   <label for="server">Endereço do servidor Python (Render)</label>
-  <input id="server" type="url" placeholder="https://seu-servidor.onrender.com">
+  <input id="server" type="url" placeholder="https://seu-servidor.onrender.com" value="https://tiktok-live-voice-1.onrender.com" autocomplete="url" autocapitalize="off" spellcheck="false">
   <label for="token">Código do painel</label>
-  <input id="token" type="password" placeholder="Código configurado no servidor">
+  <input id="token" type="password" placeholder="Código configurado no servidor" autocomplete="off" autocapitalize="off" spellcheck="false">
   <div class="actions">
-    <button id="connect">Conectar e ativar áudio</button>
-    <button id="disconnect" type="button">Desconectar</button>
+    <button id="connect" type="button">Conectar e ativar áudio</button>
+    <button id="disconnect" type="button" disabled>Desconectar</button>
   </div>
-  <p id="status" class="muted">Desconectado</p>
-  <p class="small muted">Voz automática: português brasileiro (Francisca). Mantenha esta página aberta durante a LIVE.</p>
+  <p id="status" class="status muted" role="status" aria-live="polite">Desconectado</p>
+  <p id="tiktokStatus" class="small muted" aria-live="polite"></p>
+  <p id="audioStatus" class="small muted" aria-live="polite">Áudio: toque em “Conectar e ativar áudio” para ligar.</p>
+  <p class="small muted">Voz automática: português brasileiro (Francisca). Mantenha esta página aberta e o celular sem mudo durante a LIVE.</p>
 </div>
 <div class="panel">
   <strong>Comentários recebidos</strong>
@@ -41,69 +52,416 @@ input{width:100%;box-sizing:border-box;margin:8px 0 12px}
 <div class="panel">
   <strong>Modo manual ElevenLabs</strong>
   <p class="small muted">O comentário mais recente também aparece aqui. Use copiar e cole no site da ElevenLabs. O navegador não consegue preencher outro site diretamente.</p>
-  <textarea id="manualText" rows="3" style="width:100%;box-sizing:border-box;background:#202733;color:white;border:1px solid #414957;border-radius:12px;padding:10px"></textarea>
+  <textarea id="manualText" rows="3" style="width:100%;box-sizing:border-box"></textarea>
   <button id="copy" type="button">Copiar comentário</button>
 </div>
 <script>
-let socket=null, audioContext=null, busy=false;
-const statusEl=document.getElementById('status');
-const feed=document.getElementById('feed');
-const manualText=document.getElementById('manualText');
-function status(s){statusEl.textContent=s}
-function addComment(c){
-  if(feed.querySelector('.muted')) feed.innerHTML='';
-  const div=document.createElement('div'); div.className='comment';
-  const name=document.createElement('div'); name.className='name'; name.textContent=c.username;
-  const body=document.createElement('div'); body.textContent=c.text;
-  div.append(name,body); feed.prepend(div);
-  while(feed.children.length>30) feed.lastChild.remove();
-  manualText.value=c.text;
+'use strict';
+
+const $ = (id) => document.getElementById(id);
+const statusEl = $('status');
+const tiktokEl = $('tiktokStatus');
+const audioEl = $('audioStatus');
+const feed = $('feed');
+const manualText = $('manualText');
+const connectBtn = $('connect');
+const disconnectBtn = $('disconnect');
+const serverInput = $('server');
+const tokenInput = $('token');
+
+const PING_INTERVAL_MS = 25000;
+const CONNECT_HINT_DELAY_MS = 12000;
+// Além do áudio que está tocando, guarda no máximo isto na fila. Em LIVES muito
+// movimentadas os áudios mais antigos são pulados para a voz não atrasar.
+const MAX_PENDING_AUDIO = 2;
+
+let socket = null;
+let connecting = false;
+let connectHintTimer = null;
+let pingTimer = null;
+let audioContext = null;
+
+let audioQueue = [];
+let playingAudio = false;
+let currentSource = null;
+let audioGeneration = 0;
+let skippedAudio = 0;
+
+const seenCommentIds = new Set();
+
+/* ---------- Mensagens na tela ---------- */
+
+function setStatus(text, kind) {
+  statusEl.textContent = text;
+  statusEl.className = 'status ' + (kind || 'muted');
 }
-async function playBase64(b64){
-  if(!audioContext) audioContext=new (window.AudioContext||window.webkitAudioContext)();
-  if(audioContext.state==='suspended') await audioContext.resume();
-  const raw=Uint8Array.from(atob(b64), c=>c.charCodeAt(0));
-  const decoded=await audioContext.decodeAudioData(raw.buffer);
-  await new Promise(resolve=>{
-    const source=audioContext.createBufferSource();
-    source.buffer=decoded; source.connect(audioContext.destination);
-    source.onended=resolve; source.start();
+
+function setAudioStatus(text, kind) {
+  audioEl.textContent = text;
+  audioEl.className = 'small ' + (kind || 'muted');
+}
+
+function setTiktokStatus(connected, message) {
+  if (!message) {
+    tiktokEl.textContent = '';
+    tiktokEl.className = 'small muted';
+    return;
+  }
+  tiktokEl.textContent = 'TikTok: ' + message;
+  tiktokEl.className = 'small ' + (connected ? 'ok' : 'warn');
+}
+
+/* ---------- Feed de comentários ---------- */
+
+function addComment(comment) {
+  if (!comment) return;
+  if (comment.id !== undefined && comment.id !== null) {
+    if (seenCommentIds.has(comment.id)) return;
+    seenCommentIds.add(comment.id);
+    if (seenCommentIds.size > 300) {
+      seenCommentIds.delete(seenCommentIds.values().next().value);
+    }
+  }
+
+  if (feed.querySelector('.muted')) feed.innerHTML = '';
+
+  const item = document.createElement('div');
+  item.className = 'comment';
+
+  const name = document.createElement('div');
+  name.className = 'name';
+  name.textContent = comment.username || 'usuário';
+
+  const body = document.createElement('div');
+  body.textContent = comment.text || '';
+
+  item.append(name, body);
+  feed.prepend(item);
+
+  while (feed.children.length > 30) feed.lastChild.remove();
+  manualText.value = comment.text || '';
+}
+
+/* ---------- Áudio (fila para não sobrepor uma fala na outra) ---------- */
+
+async function ensureAudioContext() {
+  const Ctor = window.AudioContext || window.webkitAudioContext;
+  if (!Ctor) throw new Error('este navegador não tem suporte a Web Audio');
+  if (!audioContext) audioContext = new Ctor();
+  if (audioContext.state === 'suspended') await audioContext.resume();
+  return audioContext;
+}
+
+function stopAudio() {
+  audioGeneration++;
+  audioQueue = [];
+  skippedAudio = 0;
+  if (currentSource) {
+    try { currentSource.onended = null; currentSource.stop(); } catch (e) { /* ignora */ }
+    currentSource = null;
+  }
+  playingAudio = false;
+}
+
+function shorten(text, max) {
+  return text.length > max ? text.slice(0, max - 1) + '…' : text;
+}
+
+function enqueueAudio(message) {
+  audioQueue.push(message);
+  while (audioQueue.length > MAX_PENDING_AUDIO) {
+    // Em sobrecarga sai primeiro o comentário comum mais antigo.
+    // Respostas automáticas ("posso perguntar?") têm prioridade e só saem se não houver mais ninguém.
+    let dropIndex = audioQueue.findIndex((item) => !item.auto_reply);
+    if (dropIndex === -1) dropIndex = 0;
+    audioQueue.splice(dropIndex, 1);
+    skippedAudio++;
+  }
+  if (!playingAudio) playNextAudio();
+}
+
+async function playBase64(base64, generation) {
+  const ctx = await ensureAudioContext();
+
+  let decoded;
+  try {
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    decoded = await ctx.decodeAudioData(bytes.buffer);
+  } catch (e) {
+    throw new Error('o áudio recebido não pôde ser decodificado');
+  }
+
+  if (generation !== audioGeneration) return;
+
+  await new Promise((resolve, reject) => {
+    try {
+      const source = ctx.createBufferSource();
+      source.buffer = decoded;
+      source.connect(ctx.destination);
+      source.onended = () => {
+        if (currentSource === source) currentSource = null;
+        resolve();
+      };
+      currentSource = source;
+      source.start(0);
+    } catch (e) {
+      reject(new Error('o navegador recusou a reprodução'));
+    }
   });
 }
-document.getElementById('connect').onclick=async()=>{
-  if(socket && socket.readyState===WebSocket.OPEN) return;
-  try{
-    audioContext=new (window.AudioContext||window.webkitAudioContext)();
-    await audioContext.resume();
-    const backend=document.getElementById('server').value.trim().replace(/\\/$/,'');
-    if(!backend){status('Informe primeiro o endereço do servidor Python.');return;}
-    const backendUrl=new URL(backend);
-    const scheme=backendUrl.protocol==='https:'?'wss':'ws';
-    const token=encodeURIComponent(document.getElementById('token').value);
-    socket=new WebSocket(`${scheme}://${backendUrl.host}/ws?token=${token}`);
-    socket.onopen=()=>{status('Conectado — áudio ativado');socket.send('ready')};
-    socket.onmessage=async ev=>{
-      const msg=JSON.parse(ev.data);
-      if(msg.type==='connected') status(`Conectado ao @${msg.username} — voz ${msg.voice}`);
-      if(msg.type==='new_comment') addComment(msg.comment);
-      if(msg.type==='comment_audio'){
-        addComment(msg.comment);
-        if(msg.auto_reply){
-          status('Resposta automática: ' + msg.spoken_text);
-        }
-        try{await playBase64(msg.audio)}catch(e){status('Comentário recebido, mas não foi possível tocar o áudio.')}
+
+async function playNextAudio() {
+  if (playingAudio) return;
+  playingAudio = true;
+  const generation = audioGeneration;
+  let failed = false;
+
+  while (audioQueue.length && generation === audioGeneration) {
+    const message = audioQueue.shift();
+    try {
+      const prefix = message.auto_reply ? 'Resposta automática: ' : 'Falando: ';
+      setAudioStatus(prefix + '“' + shorten(message.spoken_text || 'comentário', 140) + '”', 'ok');
+      await playBase64(message.audio, generation);
+    } catch (e) {
+      failed = true;
+      if (generation === audioGeneration) {
+        setAudioStatus('Comentário recebido, mas não foi possível tocar o áudio: ' + (e && e.message ? e.message : 'erro desconhecido'), 'err');
       }
-      if(msg.type==='error') status(msg.message);
-    };
-    socket.onclose=()=>status('Desconectado');
-    socket.onerror=()=>status('Erro de conexão. Confira o endereço e o código.');
-  }catch(e){status('Não foi possível ativar o áudio neste navegador.')}
-};
-document.getElementById('disconnect').onclick=()=>{if(socket)socket.close();socket=null;status('Desconectado')};
-document.getElementById('copy').onclick=async()=>{
-  try{await navigator.clipboard.writeText(manualText.value);status('Comentário copiado. Cole na ElevenLabs.')}
-  catch(e){manualText.select();status('Selecione e copie o comentário manualmente.')}
-};
+    }
+  }
+
+  if (generation === audioGeneration) {
+    playingAudio = false;
+    if (!audioQueue.length) {
+      const skipped = skippedAudio;
+      skippedAudio = 0;
+      if (!failed) {
+        const note = skipped > 0
+          ? ' (' + skipped + (skipped > 1 ? ' comentários antigos pulados' : ' comentário antigo pulado') + ' para acompanhar a LIVE)'
+          : '';
+        setAudioStatus('Áudio ativado. Aguardando novos comentários…' + note, 'muted');
+      }
+    }
+  }
+}
+
+/* ---------- Conexão WebSocket ---------- */
+
+function buildWebSocketUrl(backend) {
+  let url;
+  try {
+    url = new URL(backend);
+  } catch (e) {
+    throw new Error('Endereço do servidor inválido. Exemplo: https://tiktok-live-voice-1.onrender.com');
+  }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+    throw new Error('O endereço deve começar com https:// (ou http:// apenas em testes locais).');
+  }
+  if (window.location.protocol === 'https:' && url.protocol === 'http:') {
+    throw new Error('Este painel está em HTTPS; use o endereço HTTPS do servidor.');
+  }
+  const scheme = url.protocol === 'https:' ? 'wss' : 'ws';
+  // O código do painel NÃO vai na URL: ele é enviado como primeira mensagem,
+  // assim não aparece em logs do servidor.
+  return scheme + '://' + url.host + '/ws';
+}
+
+function stopTimers() {
+  clearTimeout(connectHintTimer);
+  connectHintTimer = null;
+  clearInterval(pingTimer);
+  pingTimer = null;
+}
+
+function startPing(ws) {
+  clearInterval(pingTimer);
+  pingTimer = setInterval(() => {
+    if (socket === ws && ws.readyState === WebSocket.OPEN) {
+      try { ws.send('ping'); } catch (e) { /* a conexão será encerrada pelo navegador */ }
+    }
+  }, PING_INTERVAL_MS);
+}
+
+function resetConnectedUi() {
+  connectBtn.disabled = false;
+  disconnectBtn.disabled = true;
+  stopTimers();
+  connecting = false;
+}
+
+connectBtn.addEventListener('click', async () => {
+  if (connecting) return;
+  if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) return;
+
+  // Reserva o clique antes de qualquer await: um toque duplo rápido não abre duas conexões.
+  connecting = true;
+  connectBtn.disabled = true;
+  disconnectBtn.disabled = false;
+
+  const fail = (message) => {
+    resetConnectedUi();
+    setStatus(message, 'err');
+  };
+
+  const backend = serverInput.value.trim();
+  const token = tokenInput.value.trim();
+
+  if (!backend) {
+    fail('Informe o endereço do servidor Python (ex.: https://tiktok-live-voice-1.onrender.com).');
+    serverInput.focus();
+    return;
+  }
+  if (!token) {
+    fail('Informe o código do painel.');
+    tokenInput.focus();
+    return;
+  }
+
+  let wsUrl;
+  try {
+    wsUrl = buildWebSocketUrl(backend);
+  } catch (e) {
+    fail(e.message);
+    return;
+  }
+
+  // Ativar o AudioContext aqui aproveita o toque do usuário (exigência do iPhone/Safari).
+  try {
+    await ensureAudioContext();
+    if (navigator.audioSession) {
+      try { navigator.audioSession.type = 'playback'; } catch (e) { /* recurso opcional do Safari */ }
+    }
+  } catch (e) {
+    fail('Não foi possível ativar o áudio neste navegador: ' + e.message);
+    return;
+  }
+
+  // Se o usuário tocou em "Desconectar" enquanto o áudio era ativado, não conecta.
+  if (!connecting) return;
+
+  setTiktokStatus(false, '');
+  setStatus('Conectando ao servidor… (se ele estava dormindo, pode levar até 1 minuto)', 'warn');
+
+  connectHintTimer = setTimeout(() => {
+    if (connecting) {
+      setStatus('Ainda conectando… o servidor gratuito do Render pode levar até 1 minuto para acordar. Aguarde.', 'warn');
+    }
+  }, CONNECT_HINT_DELAY_MS);
+
+  let ws;
+  try {
+    ws = new WebSocket(wsUrl);
+  } catch (e) {
+    fail('Não foi possível iniciar a conexão: ' + e.message);
+    return;
+  }
+
+  socket = ws;
+  let authRejected = '';
+
+  ws.onopen = () => {
+    if (socket !== ws) return;
+    connecting = false;
+    clearTimeout(connectHintTimer);
+    connectHintTimer = null;
+    ws.send(JSON.stringify({ type: 'auth', token: token }));
+    setStatus('Conexão aberta. Validando o código do painel…', 'warn');
+  };
+
+  ws.onmessage = (event) => {
+    if (socket !== ws) return;
+    let msg;
+    try {
+      msg = JSON.parse(event.data);
+    } catch (e) {
+      return;
+    }
+    if (!msg || typeof msg !== 'object') return;
+
+    if (msg.type === 'connected') {
+      setStatus('Conectado — voz ' + (msg.voice || 'padrão') + ' • conta @' + (msg.username || '?'), 'ok');
+      setTiktokStatus(Boolean(msg.tiktok_connected), msg.tiktok_message || '');
+      if (!playingAudio && !audioQueue.length) {
+        setAudioStatus('Áudio ativado. Aguardando novos comentários…', 'muted');
+      }
+      startPing(ws);
+      try { ws.send('ready'); } catch (e) { /* ignora */ }
+    } else if (msg.type === 'error') {
+      if (msg.code === 'unauthorized') {
+        authRejected = msg.message || 'Código do painel recusado pelo servidor.';
+        setStatus(authRejected, 'err');
+      } else {
+        setAudioStatus(msg.message || 'O servidor informou um erro.', 'err');
+      }
+    } else if (msg.type === 'new_comment') {
+      addComment(msg.comment);
+    } else if (msg.type === 'comment_audio') {
+      addComment(msg.comment);
+      if (msg.audio) enqueueAudio(msg);
+      else setAudioStatus('Comentário recebido, mas o servidor não enviou áudio.', 'err');
+    } else if (msg.type === 'tiktok_status') {
+      setTiktokStatus(Boolean(msg.connected), msg.message || '');
+    } else if (msg.type === 'pong') {
+      // resposta do ping de mantença da conexão
+    }
+  };
+
+  ws.onerror = () => {
+    if (socket !== ws) return;
+    if (!authRejected) {
+      setStatus('Erro de conexão com o servidor. Confira o endereço (https://…onrender.com) e a internet do celular.', 'err');
+    }
+  };
+
+  ws.onclose = (event) => {
+    if (socket !== ws) return;
+    socket = null;
+    resetConnectedUi();
+    stopAudio();
+    setTiktokStatus(false, '');
+
+    if (authRejected) {
+      setStatus(authRejected, 'err');
+    } else if (event.code === 1000) {
+      setStatus('Desconectado.', 'muted');
+      setAudioStatus('Áudio desligado.', 'muted');
+    } else if (event.code === 1008) {
+      setStatus('Código do painel recusado pelo servidor. Confira o código configurado no Render (PANEL_TOKEN).', 'err');
+      setAudioStatus('Áudio desligado.', 'muted');
+    } else if (event.code === 1006) {
+      setStatus('Não foi possível conectar ao servidor. Confira o endereço e a internet do celular. Se o servidor estava dormindo, aguarde alguns segundos e toque em conectar novamente.', 'err');
+      setAudioStatus('Áudio desligado.', 'muted');
+    } else {
+      setStatus('Conexão encerrada (código ' + event.code + (event.reason ? ': ' + event.reason : '') + '). Toque em conectar para tentar de novo.', 'err');
+      setAudioStatus('Áudio desligado.', 'muted');
+    }
+  };
+});
+
+disconnectBtn.addEventListener('click', () => {
+  const ws = socket;
+  socket = null;
+  resetConnectedUi();
+  stopAudio();
+  if (ws) {
+    try { ws.close(1000, 'user'); } catch (e) { /* ignora */ }
+  }
+  setStatus('Desconectado.', 'muted');
+  setTiktokStatus(false, '');
+  setAudioStatus('Áudio desligado.', 'muted');
+});
+
+document.getElementById('copy').addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText(manualText.value);
+    setAudioStatus('Comentário copiado. Cole na ElevenLabs.', 'muted');
+  } catch (e) {
+    manualText.select();
+    setAudioStatus('Selecione e copie o comentário manualmente.', 'warn');
+  }
+});
 </script>
 </body>
 </html>

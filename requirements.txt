@@ -1,4 +1,4 @@
-fastapi
-uvicorn[standard]
-TikTokLive
-edge-tts
+fastapi>=0.110
+uvicorn[standard]>=0.29
+TikTokLive>=6.6,<8
+edge-tts>=6.1
