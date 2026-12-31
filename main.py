@@ -9,6 +9,8 @@ import re
 import secrets
 import time
 import unicodedata
+import urllib.error
+import urllib.request
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional, Set
@@ -42,6 +44,9 @@ VOICE = os.getenv("EDGE_TTS_VOICE", "pt-BR-FranciscaNeural")
 RATE = os.getenv("EDGE_TTS_RATE", "+0%")
 MAX_COMMENT_LENGTH = int(os.getenv("MAX_COMMENT_LENGTH", "250"))
 TIKTOK_RETRY_SECONDS = max(10, int(os.getenv("TIKTOK_RETRY_SECONDS", "30")))
+# URL do backend do PENDULUM LIVE para encaminhar comentários reais da LIVE do TikTok.
+# Se estiver vazio, o encaminhamento é desativado (o painel continua funcionando normalmente).
+PENDULUM_LIVE_URL = os.getenv("PENDULUM_LIVE_URL", "").strip().rstrip("/")
 # Quantos comentários podem esperar na fila de áudio. Em LIVES muito movimentadas,
 # quando a fila enche, o comentário mais antigo é descartado da fila (continua aparecendo
 # no feed do painel) para a voz não ficar minutos atrasada em relação ao chat.
@@ -128,6 +133,30 @@ async def broadcast(payload: dict):
         clients.discard(ws)
 
 
+async def forward_comment_to_pendulum(username: str, text: str, comment_id: str):
+    """Encaminha um comentário real do TikTok para o backend do PENDULUM LIVE."""
+    if not PENDULUM_LIVE_URL:
+        return
+    try:
+        payload = json.dumps({
+            "username": username,
+            "message": text,
+            "source": "TIKTOK",
+            "clientEventId": f"tiktok-{comment_id}",
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            f"{PENDULUM_LIVE_URL}/api/events/comment",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        # Não bloqueia o fluxo principal: envia em fire-and-forget com timeout curto.
+        with urllib.request.urlopen(req, timeout=3.0) as resp:
+            resp.read()
+    except Exception as exc:
+        logger.debug("Falha ao encaminhar comentário para o PENDULUM LIVE: %s", exc)
+
+
 async def set_tiktok_state(connected: bool, message: str):
     """Atualiza o estado da conexão com o TikTok e avisa os painéis quando algo muda."""
     changed = connected != tiktok_state["connected"] or message != tiktok_state["message"]
@@ -169,6 +198,8 @@ async def handle_comment(username: str, text: str):
         except (asyncio.QueueEmpty, asyncio.QueueFull):
             pass
     await broadcast({"type": "new_comment", "comment": item})
+    # Encaminha para o PENDULUM LIVE (se configurado) para classificar, narrar e animar o pêndulo.
+    asyncio.create_task(forward_comment_to_pendulum(username, text, item["id"]))
 
 
 async def synthesize_speech(text: str) -> bytes:
