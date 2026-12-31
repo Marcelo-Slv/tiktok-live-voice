@@ -361,6 +361,20 @@ connectBtn.addEventListener('click', async () => {
   socket = ws;
   let authRejected = '';
 
+  // Chamado quando o servidor recusa o código do painel. Não esperamos o evento
+  // "close" para liberar o botão: em alguns proxies (Render) o fechamento pode
+  // demorar vários segundos, e o usuário precisa corrigir o código e tentar de novo.
+  const finishRejected = (message) => {
+    authRejected = message;
+    setStatus(message, 'err');
+    if (socket === ws) socket = null;
+    resetConnectedUi();
+    stopAudio();
+    setTiktokStatus(false, '');
+    setAudioStatus('Áudio desligado.', 'muted');
+    try { ws.close(1000, 'auth-failed'); } catch (e) { /* ignora */ }
+  };
+
   ws.onopen = () => {
     if (socket !== ws) return;
     connecting = false;
@@ -390,8 +404,7 @@ connectBtn.addEventListener('click', async () => {
       try { ws.send('ready'); } catch (e) { /* ignora */ }
     } else if (msg.type === 'error') {
       if (msg.code === 'unauthorized') {
-        authRejected = msg.message || 'Código do painel recusado pelo servidor.';
-        setStatus(authRejected, 'err');
+        finishRejected(msg.message || 'Código do painel recusado pelo servidor.');
       } else {
         setAudioStatus(msg.message || 'O servidor informou um erro.', 'err');
       }
