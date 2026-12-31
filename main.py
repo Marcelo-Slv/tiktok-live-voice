@@ -50,6 +50,8 @@ MAX_PENDING_COMMENTS = min(100, max(1, int(os.getenv("MAX_PENDING_COMMENTS", "10
 AUTH_TIMEOUT_SECONDS = 10.0
 DEDUPE_WINDOW_SECONDS = 5.0
 BASE_DIR = Path(__file__).resolve().parent
+AUDIO_DIR = BASE_DIR / "audios"
+AUDIO_DIR.mkdir(exist_ok=True)
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -195,12 +197,21 @@ async def comment_worker():
                 # Uma segunda tentativa antes de desistir: o Edge TTS falha de vez em quando.
                 await asyncio.sleep(1.5)
                 audio = await synthesize_speech(speech_text)
+            # Salva o MP3 em disco para outro projeto poder baixar/tocar (ex: OBS, pêndulo, placares).
+            audio_filename = f"{item['id']}.mp3"
+            audio_path = AUDIO_DIR / audio_filename
+            try:
+                audio_path.write_bytes(audio)
+            except Exception as exc:
+                logger.warning("Não foi possível salvar áudio em disco: %s", shorten_error(exc, 200))
+
             await broadcast({
                 "type": "comment_audio",
                 "comment": item,
                 "spoken_text": speech_text,
                 "auto_reply": bool(reply),
-                "audio": base64.b64encode(audio).decode("ascii"),
+                "audio_file": audio_filename,
+                "audio_url": f"/audios/{audio_filename}",
             })
         except asyncio.CancelledError:
             raise
@@ -326,6 +337,31 @@ async def health():
         "tiktok_status": tiktok_state["message"],
         "panel_clients": len(clients),
     }
+
+
+@app.get("/audios")
+async def list_audios():
+    """Lista os arquivos de áudio MP3 gerados pelos comentários da LIVE."""
+    try:
+        files = sorted(
+            [p.name for p in AUDIO_DIR.iterdir() if p.suffix.lower() == ".mp3"],
+            reverse=True,
+        )
+    except FileNotFoundError:
+        files = []
+    return {"audios": files, "count": len(files), "url_base": "/audios/"}
+
+
+@app.get("/audios/{filename}")
+async def get_audio(filename: str):
+    """Serve um arquivo de áudio MP3 gerado. Útil para OBS, navegador ou outro projeto."""
+    # Segurança: evita path traversal (../)
+    safe_name = Path(filename).name
+    file_path = AUDIO_DIR / safe_name
+    if not file_path.is_file():
+        from fastapi import HTTPException
+        raise HTTPException(status_code=404, detail="Áudio não encontrado")
+    return FileResponse(file_path, media_type="audio/mpeg", filename=safe_name)
 
 
 async def reject_websocket(ws: WebSocket, message: str):
